@@ -502,15 +502,22 @@ def _handle_new_command(bridge: Bridge, db_path: str, token: str, rest: str,
     return f"поднимаю {cmd} в {folder_name}, session={session_id[:8]}, задача отправлена"
 
 
-_CONTROL_HELP = (
-    "команды (слэш необязателен):\n"
-    "list-backends / lb\n"
-    "list-folders / lf\n"
-    "list-sessions / ls\n"
-    "delete-session <id> / ds <id>\n"
-    "new-session [pi|code] <клиент> [папка] [задача] / ns [pi|code] <клиент> [папка] [задача]\n"
-    "  без pi|code — как раньше, клиент для code (напр. ns mimo personal)"
-)
+def _control_help() -> str:
+    """Built fresh, not a module-level constant: the client lists must
+    track _BACKENDS/_PI_MODELS (DELTA_SPAWN_BACKENDS/DELTA_SPAWN_PI_MODELS),
+    same reasoning as _format_backend_list — a hint listing stale client
+    names is worse than no hint."""
+    return (
+        "команды (слэш необязателен):\n"
+        "list-backends / lb\n"
+        "list-folders / lf\n"
+        "list-sessions / ls\n"
+        "delete-session <id> / ds <id>\n"
+        "new-session [pi|code] <клиент> [папка] [задача] / ns [pi|code] <клиент> [папка] [задача]\n"
+        f"  code: {', '.join(_BACKENDS) or '(не настроено)'}\n"
+        f"  pi: {', '.join(_PI_MODELS) or '(не настроено)'}\n"
+        "  без pi|code — как раньше, клиент для code (напр. ns mimo personal)"
+    )
 
 
 def _process_control_commands(bridge: Bridge, db_path: str, control_chat_id: int,
@@ -539,7 +546,7 @@ def _process_control_commands(bridge: Bridge, db_path: str, control_chat_id: int
                 rest = (match.group(2) or "").strip()
                 reply = _handle_new_command(bridge, db_path, match.group(1), rest, peer_contact_id)
             else:
-                reply = _CONTROL_HELP
+                reply = _control_help()
         except Exception:
             # Defense in depth on top of mux.wait_ready's own fix
             # (2026-09-14): whatever the cause, an unhandled exception
