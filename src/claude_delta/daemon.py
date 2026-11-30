@@ -8,10 +8,20 @@ Configuration — environment variables:
   DELTA_PEER_ADDR             — user's address(es), comma-separated (personal accounts)
   DELTA_ACCOUNTS_DIR          — where deltachat-core keeps its own db
   DELTA_STORE_DB              — path to the drop-box sqlite (store.py)
-  DELTA_SPAWN_BACKENDS        — control-chat "/new-session" backends, "name=cmd,..."
-                                 (default: proxy=claude-proxy,deep=claude-deep,
-                                 mimo=claude-mimo,kimi=claude-kimi — this deployment's own
-                                 wrapper scripts, override or clear for another)
+  DELTA_SPAWN_BACKENDS        — control-chat "/new-session" clients for the "code" agent
+                                 (Claude Code CLI), "name=cmd,..." (default: proxy=claude-proxy,
+                                 deep=claude-deep,mimo=claude-mimo,kimi=claude-kimi — this
+                                 deployment's own wrapper scripts, override or clear for another)
+  DELTA_SPAWN_PI_MODELS       — control-chat "/new-session" clients for the "pi" agent,
+                                 "name=provider/model,..." (default: gpt=sub2api/gpt-6.2-sol,
+                                 mimo=xiaomi/mimo-v2.6-pro — matches this deployment's
+                                 DELTA_SPAWN_BACKENDS model choice for the same client name;
+                                 unlike the "code" backends above, pi is natively
+                                 multi-provider, so a client here is just a provider/model
+                                 pair fed straight to `pi --provider --model`, no wrapper
+                                 script). "/new-session <client> ..." with no agent word
+                                 still means "code" (see _split_agent_client) — only
+                                 "/new-session pi <client> ..." reaches this registry.
   DELTA_SPAWN_FOLDERS         — control-chat "/new-session"/"/list-folders" working
                                  directories, "name=path,..." (default: vault=~/obsidian_vault
                                  only — this deployment's own project folders, each
@@ -41,6 +51,7 @@ import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -156,6 +167,28 @@ _BACKENDS = _parse_name_value_pairs(os.environ.get(
     "DELTA_SPAWN_BACKENDS", "proxy=claude-proxy,deep=claude-deep,mimo=claude-mimo,kimi=claude-kimi",
 ))
 
+# Agent names "/new-session" accepts as an explicit first word (see
+# _split_agent_client) — "code" is the Claude Code CLI path above
+# (_BACKENDS, one wrapper script per client), "pi" is the pi coding
+# agent, which talks to providers natively via --provider/--model, so
+# its clients (_PI_MODELS below) are just provider/model pairs, not
+# commands. Fixed in source, not env-configurable like _BACKENDS/_FOLDERS
+# — these are the two multiplexer-spawnable agents this daemon's mux
+# layer actually knows how to drive, not a deployment choice.
+_AGENTS = frozenset({"pi", "code"})
+
+# Clients for the "pi" agent — "name=provider/model,...", same shape as
+# _BACKENDS but a provider/model pair instead of a command, since pi
+# (unlike claude) takes the provider right on its command line and
+# needs no per-client wrapper script. Checked fresh against
+# ~/.pi/agent/models.json on every spawn (_pi_model_catalog_has) rather
+# than trusted blind: that file is hand-edited and a renamed or removed
+# model must surface as a clear control-chat error, not a pane left
+# running a dead model.
+_PI_MODELS = _parse_name_value_pairs(os.environ.get(
+    "DELTA_SPAWN_PI_MODELS", "gpt=sub2api/gpt-6.2-sol,mimo=xiaomi/mimo-v2.6-pro",
+))
+
 # Working directories "/new-session" can spawn into, by name — this
 # deployment's project folders, presumably each with its own .mcp.json
 # (2026-09-14, on request). Every path here must already be
@@ -265,9 +298,58 @@ def _process_deletions(bridge: Bridge, db_path: str):
 
 
 def _format_backend_list() -> str:
-    if not _BACKENDS:
-        return "бэкенды не настроены (DELTA_SPAWN_BACKENDS пуст)"
-    return "\n".join(f"{name} -> {cmd}" for name, cmd in _BACKENDS.items())
+    code = ("\n".join(f"  {name} -> {cmd}" for name, cmd in _BACKENDS.items())
+            if _BACKENDS else "  не настроено (DELTA_SPAWN_BACKENDS пуст)")
+    pi = ("\n".join(f"  {name} -> {spec}" for name, spec in _PI_MODELS.items())
+          if _PI_MODELS else "  не настроено (DELTA_SPAWN_PI_MODELS пуст)")
+    return f"code:\n{code}\npi:\n{pi}"
+
+
+def _split_agent_client(token: str, rest: str) -> tuple[str, str, str]:
+    """token/rest are exactly what _NEW_SESSION_COMMAND_RE captured, i.e.
+    "ns <token> <rest...>". "ns <client> ..." — token not an agent name —
+    implies agent="code", this deployment's original one-token form, kept
+    working rather than broken by adding the agent word. "ns pi <client>
+    ..." / "ns code <client> ..." name the agent explicitly and take the
+    client from rest's first word. Same "look it up in the registry,
+    don't guess" pattern as _split_folder_and_task: _AGENTS is the only
+    thing consulted, nothing inferred from what the client name looks
+    like."""
+    if token.lower() in _AGENTS:
+        client, _, new_rest = (rest or "").strip().partition(" ")
+        return token.lower(), client, new_rest
+    return "code", token, rest
+
+
+def _pi_model_catalog_has(provider: str, model: str) -> bool:
+    """True if `pi --list-models <provider>/<model>` lists this exact
+    pair right now. Queried fresh on every spawn rather than trusted from
+    DELTA_SPAWN_PI_MODELS alone — ~/.pi/agent/models.json is hand-edited,
+    and a renamed/removed model there must surface as a clear
+    control-chat error, not a pane left running a dead model (same
+    "don't type blind into something that might not be there" principle
+    as wait_ready below). Exact-equality match on the first two columns,
+    not just "did the query return something": pi's search is fuzzy, so
+    e.g. "xiaomi/mimo-v2.6-pro" also matches
+    "xiaomi/mimo-v2.6-pro-ultraspeed" in the output.
+
+    No separate `pi auth check` call: gpt/mimo (DELTA_SPAWN_PI_MODELS'
+    only entries as of 2026-11-30) are both static-API-key providers
+    baked straight into models.json, so catalog presence already implies
+    readiness. An OAuth-style provider added later would need that
+    check added back just for itself.
+    """
+    try:
+        out = subprocess.run(["pi", "--list-models", f"{provider}/{model}"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout
+    except Exception:
+        log.exception("pi --list-models %s/%s: не удалось выполнить", provider, model)
+        return False
+    for line in out.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 2 and cols[0] == provider and cols[1] == model:
+            return True
+    return False
 
 
 def _format_folder_list() -> str:
@@ -317,22 +399,36 @@ def _handle_delete_command(db_path: str, prefix: str, peer_contact_id: int) -> s
     return f"удаляю чат сессии {prefix} (chat_id={sess['chat_id']})"
 
 
-def _handle_new_command(bridge: Bridge, db_path: str, backend: str, rest: str,
+def _handle_new_command(bridge: Bridge, db_path: str, token: str, rest: str,
                         peer_contact_id: int) -> str:
-    """rest is everything after the backend name — "[folder] [task]", see
-    _split_folder_and_task. Both folder and task are optional independent
-    of each other: "/new-session deep" (default folder, no task),
-    "/new-session deep pirelli" (folder, no task), "/new-session deep
-    pirelli чини баг" (both), "/new-session deep чини баг" (default
-    folder, task — "чини" isn't a configured folder name so the whole
-    rest stays the task). No task just spins the session up and leaves it
-    waiting; the user then talks to it normally through its own (freshly
-    created) group chat, same as any other session — skips the
-    wait_ready/send_keys dance entirely in that case, nothing to type yet
-    so nothing to wait ready for."""
-    cmd = _BACKENDS.get(backend.lower())
-    if cmd is None:
-        return f"не знаю бэкенд {backend!r} — есть {', '.join(_BACKENDS)}"
+    """token/rest are exactly what _NEW_SESSION_COMMAND_RE captured — see
+    _split_agent_client for how the agent word is optional. What's left
+    of rest after that is "[folder] [task]", see _split_folder_and_task.
+    Both folder and task are optional independent of each other:
+    "/new-session deep" (default folder, no task), "/new-session deep
+    pirelli" (folder, no task), "/new-session deep pirelli чини баг"
+    (both), "/new-session deep чини баг" (default folder, task — "чини"
+    isn't a configured folder name so the whole rest stays the task). No
+    task just spins the session up and leaves it waiting; the user then
+    talks to it normally through its own (freshly created) group chat,
+    same as any other session — skips the wait_ready/send_keys dance
+    entirely in that case, nothing to type yet so nothing to wait ready
+    for."""
+    agent, client, rest = _split_agent_client(token, rest)
+
+    if agent == "code":
+        cmd = _BACKENDS.get(client.lower())
+        if cmd is None:
+            return f"не знаю клиента {client!r} для code — есть {', '.join(_BACKENDS)}"
+    else:  # agent == "pi"
+        spec = _PI_MODELS.get(client.lower())
+        if spec is None:
+            return f"не знаю клиента {client!r} для pi — есть {', '.join(_PI_MODELS)}"
+        provider, _, model = spec.partition("/")
+        if not _pi_model_catalog_has(provider, model):
+            return (f"{provider}/{model} (клиент {client!r} для pi) не нашёл в каталоге pi "
+                    f"прямо сейчас — сверься с `pi --list-models` и DELTA_SPAWN_PI_MODELS")
+        cmd = f"pi --provider {provider} --model {model}"
 
     folder_name, task = _split_folder_and_task(rest)
     cwd = _FOLDERS.get(folder_name)
@@ -370,8 +466,8 @@ def _handle_new_command(bridge: Bridge, db_path: str, backend: str, rest: str,
         # from here on: the user just writes into its (now-promoted)
         # group chat, normal delivery picks it up.
         store.enqueue_outbox(db_path, session_id, chat_id, f"сессия {session_id[:8]} поднята ({cmd}), жду задачу")
-        log.info("сессия %s: создана по команде /new-session %s %s без задачи, панель %s",
-                 session_id, backend, folder_name, target)
+        log.info("сессия %s: создана по команде /new-session %s %s %s без задачи, панель %s",
+                 session_id, agent, client, folder_name, target)
         return f"поднимаю {cmd} в {folder_name}, session={session_id[:8]}, без задачи — пиши прямо в её чат"
 
     # Block here until the pane's status line proves the TUI is actually
@@ -401,7 +497,8 @@ def _handle_new_command(bridge: Bridge, db_path: str, backend: str, rest: str,
         return f"session={session_id[:8]} поднята, но задачу напечатать не вышло — см. чат"
 
     store.enqueue_outbox(db_path, session_id, chat_id, f"сессия {session_id[:8]} поднята ({cmd})")
-    log.info("сессия %s: создана по команде /new-session %s %s, панель %s", session_id, backend, folder_name, target)
+    log.info("сессия %s: создана по команде /new-session %s %s %s, панель %s",
+             session_id, agent, client, folder_name, target)
     return f"поднимаю {cmd} в {folder_name}, session={session_id[:8]}, задача отправлена"
 
 
@@ -411,7 +508,8 @@ _CONTROL_HELP = (
     "list-folders / lf\n"
     "list-sessions / ls\n"
     "delete-session <id> / ds <id>\n"
-    "new-session <backend> [папка] [задача] / ns <backend> [папка] [задача]"
+    "new-session [pi|code] <клиент> [папка] [задача] / ns [pi|code] <клиент> [папка] [задача]\n"
+    "  без pi|code — как раньше, клиент для code (напр. ns mimo personal)"
 )
 
 
