@@ -352,6 +352,41 @@ def _pi_model_catalog_has(provider: str, model: str) -> bool:
     return False
 
 
+# The armed-chat behavioral contract (ask via `send` instead of stopping,
+# proactive updates, what the [delta-chat:reminder] tag means, ...) lives
+# in ~/.claude/commands/delta-chat.md for the "code" agent — but that's a
+# Claude Code slash command, invisible to a pi session (different
+# extension/skill system entirely, no shared discovery). Without an
+# equivalent, a /new-session pi session gets the exact same forwarded
+# prompts and injected chat text as a code session, with no way to know
+# what any of it means. This file is pi's version of that contract,
+# fed in via --append-system-prompt at spawn time (see _handle_new_command)
+# — trimmed to just the behavioral rules, since the on/check/off dispatch
+# mechanics it skips are already done by the daemon itself for a
+# /new-session spawn (chat created, session registered) before the pane
+# ever starts.
+_PI_CONTEXT_PATH = os.path.normpath(os.path.join(
+    os.path.dirname(__file__), "..", "..", "deploy", "pi-delta-chat-context.md"))
+
+
+def _pi_system_prompt(session_id: str) -> str | None:
+    """Text for pi's --append-system-prompt, with {SESSION_ID} filled in
+    so it can call `claude-delta send/send-file/rename/close` with a
+    literal session_id — pi has no $CLAUDE_CODE_SESSION_ID-equivalent env
+    var for cli.py's _session_id() to fall back on. None (logged, not
+    raised) if the file can't be read: the pi session still starts, just
+    without knowing the armed-chat contract — better than refusing to
+    spawn over a missing doc file."""
+    try:
+        with open(_PI_CONTEXT_PATH, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        log.exception("не удалось прочитать %s — pi-сессия поднимется без контекста armed-чата",
+                       _PI_CONTEXT_PATH)
+        return None
+    return text.replace("{SESSION_ID}", session_id)
+
+
 def _format_folder_list() -> str:
     if not _FOLDERS:
         return "папки не настроены (DELTA_SPAWN_FOLDERS пуст)"
@@ -415,6 +450,12 @@ def _handle_new_command(bridge: Bridge, db_path: str, token: str, rest: str,
     entirely in that case, nothing to type yet so nothing to wait ready
     for."""
     agent, client, rest = _split_agent_client(token, rest)
+    # Generated here, not just before spawn_cmd below, because the pi
+    # branch needs it already baked into --append-system-prompt (see
+    # _pi_system_prompt) — pi has no $CLAUDE_CODE_SESSION_ID-equivalent
+    # env var for `claude-delta send` to fall back on, so the session_id
+    # has to be spelled out verbatim for it up front.
+    session_id = str(uuid.uuid4())
 
     if agent == "code":
         cmd = _BACKENDS.get(client.lower())
@@ -429,13 +470,15 @@ def _handle_new_command(bridge: Bridge, db_path: str, token: str, rest: str,
             return (f"{provider}/{model} (клиент {client!r} для pi) не нашёл в каталоге pi "
                     f"прямо сейчас — сверься с `pi --list-models` и DELTA_SPAWN_PI_MODELS")
         cmd = f"pi --provider {provider} --model {model}"
+        prompt = _pi_system_prompt(session_id)
+        if prompt:
+            cmd += f" --append-system-prompt {shlex.quote(prompt)}"
 
     folder_name, task = _split_folder_and_task(rest)
     cwd = _FOLDERS.get(folder_name)
     if cwd is None:
         return f"не знаю папку {folder_name!r} — есть {', '.join(_FOLDERS)} (проверь DELTA_SPAWN_DEFAULT_FOLDER)"
 
-    session_id = str(uuid.uuid4())
     # expanduser THEN quote — folder names/paths can (and do: project
     # names in this deployment are Russian phrases with spaces) contain
     # spaces; quoting a literal "~/..." would break tilde expansion
